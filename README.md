@@ -19,6 +19,45 @@ mineflayer-mcp
 Mineflayer ──► Minecraft server
 ```
 
+## Results
+
+**From an empty inventory to a dead ender dragon in 2 h 7 min**, in survival on normal difficulty, played by Claude Opus 5.6
+in Claude Code, with Gemini Decision 2 for the reflexes:
+
+| Iron pickaxe | Diamonds | Full diamond armor | Nether | Fortress | Stronghold | The End | Dragon dead |
+|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| 0:06 | 0:12 | 0:15 | 0:21 | 0:26 | 1:35 | 1:36 | **2:07** |
+
+It took 608 actions, half of them done within 2.6 seconds, and 4 deaths, all after entering the End. This is the best of the
+five runs that got there from nothing. The other four, with other versions of the tools, took between 4 h 23 min and
+24 h 43 min. Three agents played it in turn, each going by the notes of the one before. The first was told nothing about the
+map, but the tools had been improved on that map before.
+
+**No deaths in 162 tries at 27 dangerous scenes**, with the player mostly in iron armor and the agent taking four seconds
+between two calls. Each scene was played three times with a decision API and three times without. The scenes are modeled on
+earlier deaths. Some of them:
+
+| Scene | Health lost, of 20 (average) |
+|---|---|
+| An errand with five blazes close by | 0 to 1.7 |
+| Three wither skeletons in the open | 1 |
+| Hunting two endermen in a group of five | 0 |
+| Two creepers walk up while the agent thinks | 0 |
+| A harmful cloud underfoot, like dragon's breath | 6 |
+| In the middle of a pool of lava | 6.5 to 7 |
+
+**What a call gets done:**
+
+| Call | Result |
+|---|---|
+| `go_to`, 25 to 60 m through the Nether (no mobs) | arrived on 19 of 20 routes, 23 s on average |
+| `go_to`, the same distances in the Overworld (no mobs) | arrived on 20 of 20 routes, 11 s on average |
+| `collect` 20 iron ore with an iron pickaxe | 77 s |
+| `collect` 14 logs with an iron axe | 15 to 18 s |
+| `collect` 24 stone with a stone pickaxe | 27 s |
+
+The scenes and calls were measured with the code in this repository, the full run with the versions just before it.
+
 ## What you need
 
 - **Node.js 24** or newer (the TypeScript sources run as they are, there is no build step)
