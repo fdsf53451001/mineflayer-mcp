@@ -1,0 +1,947 @@
+diff --git a/node_modules/mineflayer-pathfinder/index.d.ts b/node_modules/mineflayer-pathfinder/index.d.ts
+index 81bf937..29626c7 100644
+--- a/node_modules/mineflayer-pathfinder/index.d.ts
++++ b/node_modules/mineflayer-pathfinder/index.d.ts
+@@ -45,6 +45,8 @@ declare module 'mineflayer-pathfinder' {
+ 		isMoving(): boolean;
+ 		isMining(): boolean;
+ 		isBuilding(): boolean;
++		/** a search is running and the player stands still for it */
++		isThinking(): boolean;
+ 	}
+ 
+ 	export namespace goals {
+diff --git a/node_modules/mineflayer-pathfinder/index.js b/node_modules/mineflayer-pathfinder/index.js
+index b38bd30..02fe48d 100644
+--- a/node_modules/mineflayer-pathfinder/index.js
++++ b/node_modules/mineflayer-pathfinder/index.js
+@@ -16,14 +16,20 @@ function inject (bot) {
+   const waterType = bot.registry.blocksByName.water.id
+   const ladderId = bot.registry.blocksByName.ladder.id
+   const vineId = bot.registry.blocksByName.vine.id
++  const airTypes = new Set(['air', 'cave_air', 'void_air'].map(name => bot.registry.blocksByName[name]?.id))
+   let stateMovements = new Movements(bot)
+   let stateGoal = null
+   let astarContext = null
+   let astartTimedout = false
+   let dynamicGoal = false
+   let path = []
++  let round = 0 // counts the resets: work of an abandoned route that ends late must not touch the next one
+   let pathUpdated = false
++  let lastStatus = null // how the last finished search ended
++  let changedMeanwhile = [] // what changed in the world while a search was running
++  let loadedMeanwhile = false // more of the world came into view while a search was running
+   let digging = false
++  let diggingBlock = null
+   let placing = false
+   let placingBlock = null
+   let lastNodeTime = performance.now()
+@@ -61,10 +67,7 @@ function inject (bot) {
+   }
+ 
+   bot.pathfinder.getPathTo = (movements, goal, timeout) => {
+-    const generator = bot.pathfinder.getPathFromTo(movements, bot.entity.position, goal, { timeout })
+-    const { value: { result, astarContext: context } } = generator.next()
+-    astarContext = context
+-    return result
++    return bot.pathfinder.getPathFromTo(movements, bot.entity.position, goal, { timeout }).next().value.result
+   }
+ 
+   bot.pathfinder.getPathFromTo = function * (movements, startPos, goal, options = {}) {
+@@ -81,7 +84,8 @@ function inject (bot) {
+       const dy = startPos.y - p.y
+       const b = bot.blockAt(p) // The block we are standing in
+       // Offset the floored bot position by one if we are standing on a block that has not the full height but is solid
+-      const offset = (b && dy > 0.001 && bot.entity.onGround && !stateMovements.emptyBlocks.has(b.type)) ? 1 : 0
++      // carpets (and other blocks under 0.1 high) are walked in, not stood on: standing on one does not raise the start node
++      const offset = (b && dy > 0.001 && bot.entity.onGround && !stateMovements.emptyBlocks.has(b.type) && !stateMovements.carpets.has(b.type)) ? 1 : 0
+       start = new Move(p.x, p.y + offset, p.z, movements.countScaffoldingItems(), 0)
+     }
+     if (movements.allowEntityDetection) {
+@@ -116,26 +120,34 @@ function inject (bot) {
+ 
+   function detectDiggingStopped () {
+     digging = false
+-    bot.removeAllListeners('diggingAborted', detectDiggingStopped)
+-    bot.removeAllListeners('diggingCompleted', detectDiggingStopped)
++    bot.removeListener('diggingAborted', detectDiggingStopped)
++    bot.removeListener('diggingCompleted', detectDiggingStopped)
+   }
+ 
+   function resetPath (reason, clearStates = true) {
+     if (!stopPathing && path.length > 0) bot.emit('path_reset', reason)
+     path = []
++    round++
++    returningPos = null
+     if (digging) {
++      bot.removeListener('diggingAborted', detectDiggingStopped)
++      bot.removeListener('diggingCompleted', detectDiggingStopped)
+       bot.on('diggingAborted', detectDiggingStopped)
+       bot.on('diggingCompleted', detectDiggingStopped)
+       bot.stopDigging()
+     }
++    const wasPlacing = placing // backing up to an edge, sneaking: the next route would walk against those keys
+     placing = false
+     pathUpdated = false
+     astarContext = null
++    astartTimedout = false
++    changedMeanwhile = []
++    loadedMeanwhile = false
+     lockEquipItem.release()
+     lockPlaceBlock.release()
+     lockUseBlock.release()
+     stateMovements.clearCollisionIndex()
+-    if (clearStates) bot.clearControlStates()
++    if (clearStates || wasPlacing) letGo()
+     if (stopPathing) return stop()
+   }
+ 
+@@ -154,6 +166,7 @@ function inject (bot) {
+   bot.pathfinder.isMoving = () => path.length > 0
+   bot.pathfinder.isMining = () => digging
+   bot.pathfinder.isBuilding = () => placing
++  bot.pathfinder.isThinking = () => astartTimedout
+ 
+   bot.pathfinder.goto = (goal) => {
+     return gotoUtil(bot, goal)
+@@ -163,12 +176,37 @@ function inject (bot) {
+     stopPathing = true
+   }
+ 
++  bot.on('physicsTick', () => { if (bot.entity) Physics.clearOfWalls(bot.entity.position) }) // before the position is sent
+   bot.on('physicsTick', monitorMovement)
+ 
+   function postProcessPath (path) {
++    // (on copies: the nodes still belong to the search, which may go on from them)
++    path = path.map(node => Object.assign(Object.create(Object.getPrototypeOf(node)), node))
++    aimAtNodes(path)
++
++    if (!bot.pathfinder.enablePathShortcut || stateMovements.exclusionAreasStep.length !== 0 || path.length === 0) return path
++
++    const newPath = []
++    let lastNode = bot.entity.position
++    for (let i = 1; i < path.length; i++) {
++      const node = path[i]
++      if (Math.abs(node.y - lastNode.y) > 0.5 || node.toBreak.length > 0 || node.toPlace.length > 0 || !physics.canStraightLineBetween(lastNode, node)) {
++        newPath.push(path[i - 1])
++        lastNode = path[i - 1]
++      }
++    }
++    newPath.push(path[path.length - 1])
++    return newPath
++  }
++
++  // From cells to the points to walk to: the middle, on top of what is there. Up to the first node that needs digging
++  // or placing: what is there after that is seen when it is done.
++  function aimAtNodes (path) {
+     for (let i = 0; i < path.length; i++) {
+       const curPoint = path[i]
+       if (curPoint.toBreak.length > 0 || curPoint.toPlace.length > 0) break
++      if (curPoint.aimed) continue
++      curPoint.aimed = true
+       const b = bot.blockAt(new Vec3(curPoint.x, curPoint.y, curPoint.z))
+       if (b && (b.type === waterType || ((b.type === ladderId || b.type === vineId) && i + 1 < path.length && path[i + 1].y < curPoint.y))) {
+         curPoint.x = Math.floor(curPoint.x) + 0.5
+@@ -176,7 +214,8 @@ function inject (bot) {
+         curPoint.z = Math.floor(curPoint.z) + 0.5
+         continue
+       }
+-      let np = getPositionOnTopOf(b)
++      // a door is walked through, not stood on: aim at the floor under it (else the bot tries to climb the door panel)
++      let np = (b && b.name && b.name.endsWith('_door')) ? null : getPositionOnTopOf(b)
+       if (np === null) np = getPositionOnTopOf(bot.blockAt(new Vec3(curPoint.x, curPoint.y - 1, curPoint.z)))
+       if (np) {
+         curPoint.x = np.x
+@@ -188,20 +227,6 @@ function inject (bot) {
+         curPoint.z = Math.floor(curPoint.z) + 0.5
+       }
+     }
+-
+-    if (!bot.pathfinder.enablePathShortcut || stateMovements.exclusionAreasStep.length !== 0 || path.length === 0) return path
+-
+-    const newPath = []
+-    let lastNode = bot.entity.position
+-    for (let i = 1; i < path.length; i++) {
+-      const node = path[i]
+-      if (Math.abs(node.y - lastNode.y) > 0.5 || node.toBreak.length > 0 || node.toPlace.length > 0 || !physics.canStraightLineBetween(lastNode, node)) {
+-        newPath.push(path[i - 1])
+-        lastNode = path[i - 1]
+-      }
+-    }
+-    newPath.push(path[path.length - 1])
+-    return newPath
+   }
+ 
+   function pathFromPlayer (path) {
+@@ -234,6 +259,12 @@ function inject (bot) {
+     path.splice(0, minI)
+   }
+ 
++  // A cobweb right over a head that is out of the water: who swims up into it hangs there, and hardly sinks again.
++  function webOverhead (p) {
++    if (bot.blockAt(p.offset(0, 1.62, 0), false)?.type === waterType) return false
++    return [-0.3, 0.3].some(x => [-0.3, 0.3].some(z => bot.blockAt(p.offset(x, 2.2, z), false)?.name === 'cobweb'))
++  }
++
+   function isPositionNearPath (pos, path) {
+     let prevNode = null
+     for (const node of path) {
+@@ -335,13 +366,53 @@ function inject (bot) {
+     bot.entity.velocity.x = 0
+     bot.entity.velocity.z = 0
+ 
+-    const blockX = Math.floor(bot.entity.position.x) + 0.5
+-    const blockZ = Math.floor(bot.entity.position.z) + 0.5
+-
+     // Make sure our bounding box don't collide with neighboring blocks
+     // otherwise recenter the position
+-    if (Math.abs(bot.entity.position.x - blockX) > 0.2) { bot.entity.position.x = blockX }
+-    if (Math.abs(bot.entity.position.z - blockZ) > 0.2) { bot.entity.position.z = blockZ }
++    const cell = supportingCell()
++    if (!cell) return
++    if (Math.abs(bot.entity.position.x - cell.x) > 0.2) { bot.entity.position.x = cell.x }
++    if (Math.abs(bot.entity.position.z - cell.z) > 0.2) { bot.entity.position.z = cell.z }
++  }
++
++  // All keys up. Whoever hangs on an edge by a toe (sneaking) would slide off it: back onto the block first.
++  function letGo () {
++    const p = bot.entity?.position
++    const cell = p && bot.entity.onGround && supportingCell()
++    if (cell && (cell.x !== Math.floor(p.x) + 0.5 || cell.z !== Math.floor(p.z) + 0.5)) fullStop()
++    else bot.clearControlStates()
++  }
++
++  // The middle of the cell that carries the player (none in the air). At an edge the cell under the middle of the body
++  // can be the open one beside it: recentered there, the player falls.
++  function supportingCell () {
++    const p = bot.entity.position
++    const solid = (x, dy, z) => bot.blockAt(new Vec3(x, p.y + dy, z), false)?.boundingBox === 'block'
++    const carries = (x, z) => [-0.01, -0.51].some(dy => solid(x, dy, z)) && ![0.6, 1.6].some(dy => solid(x, dy, z)) // (not a wall)
++    let best = null
++    for (const x of [p.x, p.x - 0.3, p.x + 0.3]) {
++      for (const z of [p.z, p.z - 0.3, p.z + 0.3]) {
++        const cell = { x: Math.floor(x) + 0.5, z: Math.floor(z) + 0.5 }
++        cell.away = Math.hypot(cell.x - p.x, cell.z - p.z)
++        if ((!best || cell.away < best.away) && carries(x, z)) best = cell
++      }
++    }
++    return best
++  }
++
++  // Where a search begins: for a player in the air, where it will come down. A route from a cell in the air builds and
++  // jumps from a height the player is not at.
++  function standingPlace () {
++    const { position, onGround, isInWater, isInLava } = bot.entity
++    if (onGround || isInWater || isInLava) return position
++    const place = position.floored()
++    for (let d = 0; d < 5; d++) {
++      const here = bot.blockAt(place, false)
++      // (over water it does not come down to the ground: it floats, and no route leads up from the bottom)
++      if (here && (here.boundingBox === 'block' || stateMovements.climbables.has(here.type) || stateMovements.liquids.has(here.type))) break
++      if (bot.blockAt(place.offset(0, -1, 0), false)?.boundingBox === 'block') return new Vec3(position.x, place.y, position.z)
++      place.y--
++    }
++    return position
+   }
+ 
+   function moveToEdge (refBlock, edge) {
+@@ -395,11 +466,19 @@ function inject (bot) {
+     fullStop()
+   }
+ 
++  // the block just dug or placed by the walk itself, as the route has it
++  function isOwnWork (block) {
++    const p = block.position
++    if (digging && diggingBlock && p.equals(diggingBlock)) return block.boundingBox === 'empty' && !stateMovements.liquids.has(block.type)
++    return placing && placingBlock && block.boundingBox === 'block' &&
++      p.x === placingBlock.x + placingBlock.dx && p.y === placingBlock.y + placingBlock.dy && p.z === placingBlock.z + placingBlock.dz
++  }
++
+   bot.on('blockUpdate', (oldBlock, newBlock) => {
+-    if (!oldBlock || !newBlock) return
+-    if (isPositionNearPath(oldBlock.position, path) && oldBlock.type !== newBlock.type) {
+-      resetPath('block_updated', false)
+-    }
++    if (!oldBlock || !newBlock || oldBlock.type === newBlock.type) return
++    if (isOwnWork(newBlock) || !stateMovements.differs(oldBlock, newBlock)) return
++    if (astartTimedout) changedMeanwhile.push(oldBlock.position)
++    if (isPositionNearPath(oldBlock.position, path)) resetPath('block_updated', false)
+   })
+ 
+   bot.on('chunkColumnLoad', (chunk) => {
+@@ -411,11 +490,46 @@ function inject (bot) {
+           astarContext.visitedChunks.has(`${cx},${cz - 1}`) ||
+           astarContext.visitedChunks.has(`${cx + 1},${cz}`) ||
+           astarContext.visitedChunks.has(`${cx},${cz + 1}`)) {
+-        resetPath('chunk_loaded', false)
++        // (a route that was found to its end stays good, and a search still running may yet find one)
++        if (astartTimedout) loadedMeanwhile = true
++        // (a route being walked is walked to its end: the search goes on from there, with the new land in it)
++        else if (lastStatus === 'noPath' || (lastStatus === 'timeout' && path.length === 0)) resetPath('chunk_loaded', false)
+       }
+     }
+   })
+ 
++  // Only the route of a finished search is walked. The best route so far changes from tick to tick: whoever follows it
++  // digs, builds and falls in all directions. (A moving target is followed on what is known: it is elsewhere before a
++  // long search ends.)
++  function takeRoute (results, later = false) {
++    astartTimedout = results.status === 'partial'
++    if (astartTimedout && !dynamicGoal) {
++      if (bot.entity.onGround) fullStop()
++      else bot.clearControlStates()
++      bot.setControlState('jump', bot.entity.isInLava || (bot.entity.isInWater && !webOverhead(bot.entity.position))) // not to sink meanwhile
++      return
++    }
++    results.path = postProcessPath(results.path)
++    if (later) {
++      // the search began where the player stood then, in the world as it was then
++      // (only who followed something moving, or drifted in water, is elsewhere by now)
++      if (dynamicGoal || !bot.entity.onGround) pathFromPlayer(results.path)
++      const next = results.path[0]
++      const away = next && !next.parkour && Math.hypot(Math.floor(next.x) + 0.5 - bot.entity.position.x, Math.floor(next.z) + 0.5 - bot.entity.position.z)
++      if (away > 2.5 || changedMeanwhile.some(pos => isPositionNearPath(pos, results.path)) || (loadedMeanwhile && results.status === 'noPath')) {
++        resetPath('outdated', false)
++        return
++      }
++    }
++    if (!astartTimedout) {
++      lastStatus = results.status
++      changedMeanwhile = []
++      loadedMeanwhile = false
++    }
++    path = results.path
++    bot.emit('path_update', results)
++  }
++
+   function monitorMovement () {
+     // Test freemotion
+     if (stateMovements && stateMovements.allowFreeMotion && stateGoal && stateGoal.entity) {
+@@ -440,12 +554,7 @@ function inject (bot) {
+     }
+ 
+     if (astarContext && astartTimedout) {
+-      const results = astarContext.compute()
+-      results.path = postProcessPath(results.path)
+-      pathFromPlayer(results.path)
+-      bot.emit('path_update', results)
+-      path = results.path
+-      astartTimedout = results.status === 'partial'
++      takeRoute(astarContext.compute(), true)
+     }
+ 
+     if (bot.pathfinder.LOSWhenPlacingBlocks && returningPos) {
+@@ -460,14 +569,14 @@ function inject (bot) {
+           if (!dynamicGoal) {
+             bot.emit('goal_reached', stateGoal)
+             stateGoal = null
++            astartTimedout = false
+             fullStop()
+           }
+         } else if (!pathUpdated) {
+-          const results = bot.pathfinder.getPathTo(stateMovements, stateGoal)
+-          bot.emit('path_update', results)
+-          path = results.path
+-          astartTimedout = results.status === 'partial'
++          const { value } = bot.pathfinder.getPathFromTo(stateMovements, standingPlace(), stateGoal, { optimizePath: false }).next()
++          astarContext = value.astarContext
+           pathUpdated = true
++          takeRoute(value.result)
+         }
+       }
+     }
+@@ -478,20 +587,26 @@ function inject (bot) {
+ 
+     let nextPoint = path[0]
+     const p = bot.entity.position
++    const own = round
+ 
+     // Handle digging
++    // (the step before has often opened the cell already: a pillar through rock digs each one from below)
++    while (!digging && nextPoint.toBreak.length > 0 && airTypes.has(bot.blockAt(nextPoint.toBreak[0], false)?.type)) nextPoint.toBreak.shift()
+     if (digging || nextPoint.toBreak.length > 0) {
+       if (!digging && bot.entity.onGround) {
+         digging = true
+         const b = nextPoint.toBreak.shift()
+         const block = bot.blockAt(new Vec3(b.x, b.y, b.z), false)
++        // the chunk was unloaded (or the block is gone): replan instead of crashing the physics tick
++        if (!block) { digging = false; resetPath('dig_error'); return }
++        diggingBlock = block.position
+         const tool = bot.pathfinder.bestHarvestTool(block)
+         fullStop()
+ 
+         const digBlock = () => {
+           bot.dig(block, true)
+             .catch(_ignoreError => {
+-              resetPath('dig_error')
++              if (round === own) resetPath('dig_error')
+             })
+             .then(function () {
+               lastNodeTime = performance.now()
+@@ -504,7 +619,7 @@ function inject (bot) {
+         } else {
+           bot.equip(tool, 'hand')
+             .catch(_ignoreError => {})
+-            .then(() => digBlock())
++            .then(() => { if (round === own) digBlock(); else digging = false })
+         }
+       }
+       return
+@@ -517,16 +632,20 @@ function inject (bot) {
+         placingBlock = nextPoint.toPlace.shift()
+         fullStop()
+       }
++      // the queue can run dry after opening a door (useOne): nothing left to place on this node
++      if (!placingBlock) { placing = false; return }
+ 
+       // Open gates or doors
+       if (placingBlock?.useOne) {
+         if (!lockUseBlock.tryAcquire()) return
+         bot.activateBlock(bot.blockAt(new Vec3(placingBlock.x, placingBlock.y, placingBlock.z))).then(() => {
++          if (round !== own) return
++          bot.emit('path_opened', new Vec3(placingBlock.x, placingBlock.y, placingBlock.z))
+           lockUseBlock.release()
+           placingBlock = nextPoint.toPlace.shift()
+         }, err => {
+           console.error(err)
+-          lockUseBlock.release()
++          if (round === own) lockUseBlock.release()
+         })
+         return
+       }
+@@ -541,28 +660,32 @@ function inject (bot) {
+       let canPlace = true
+       if (placingBlock.jump) {
+         bot.setControlState('jump', true)
+-        canPlace = placingBlock.y + 1 < bot.entity.position.y
++        canPlace = placingBlock.y + 2 <= bot.entity.position.y // the feet are clear of the cell to fill
+       }
+       if (canPlace) {
+         if (!lockEquipItem.tryAcquire()) return
+         bot.equip(block, 'hand')
+           .then(function () {
++            if (round !== own) return
+             lockEquipItem.release()
+             const refBlock = bot.blockAt(new Vec3(placingBlock.x, placingBlock.y, placingBlock.z), false)
+             if (!lockPlaceBlock.tryAcquire()) return
+             if (interactableBlocks.includes(refBlock.name)) {
+               bot.setControlState('sneak', true)
+             }
+-            bot.placeBlock(refBlock, new Vec3(placingBlock.dx, placingBlock.dy, placingBlock.dz))
++            // (looking there at once: a slow turn of the head outlasts the jump)
++            bot._placeBlockWithOptions(refBlock, new Vec3(placingBlock.dx, placingBlock.dy, placingBlock.dz), { swingArm: 'right', forceLook: true })
+               .then(function () {
+                 // Dont release Sneak if the block placement was not successful
+                 bot.setControlState('sneak', false)
++                if (round !== own) return
+                 if (bot.pathfinder.LOSWhenPlacingBlocks && placingBlock.returnPos) returningPos = placingBlock.returnPos.clone()
+               })
+               .catch(_ignoreError => {
+-                resetPath('place_error')
++                if (round === own) resetPath('place_error')
+               })
+               .then(() => {
++                if (round !== own) return
+                 lockPlaceBlock.release()
+                 placing = false
+                 lastNodeTime = performance.now()
+@@ -573,6 +696,7 @@ function inject (bot) {
+       return
+     }
+ 
++    aimAtNodes(path)
+     let dx = nextPoint.x - p.x
+     const dy = nextPoint.y - p.y
+     let dz = nextPoint.z - p.z
+@@ -590,6 +714,8 @@ function inject (bot) {
+         if (!dynamicGoal && stateGoal && (stateGoal.isEnd(p.floored()) || stateGoal.isEnd(p.floored().offset(0, 1, 0)))) {
+           bot.emit('goal_reached', stateGoal)
+           stateGoal = null
++        } else if (lastStatus === 'timeout') {
++          pathUpdated = false // the end of what the search had found in its time: look on from here
+         }
+         fullStop()
+         return
+@@ -609,12 +735,13 @@ function inject (bot) {
+     bot.setControlState('jump', false)
+ 
+     if (bot.entity.isInWater) {
+-      bot.setControlState('jump', true)
++      bot.setControlState('jump', nextPoint.y > p.y + 0.5 || !webOverhead(p))
+       bot.setControlState('sprint', false)
+     } else if (stateMovements.allowSprinting && physics.canStraightLine(path, true)) {
+       bot.setControlState('jump', false)
+       bot.setControlState('sprint', true)
+-    } else if (stateMovements.allowSprinting && physics.canSprintJump(path)) {
++    } else if (stateMovements.allowSprinting && !(nextPoint.y < p.y - 1 && physics.canStraightLine(path)) && physics.canSprintJump(path)) {
++      // (not down a drop that a step does: the jump makes the fall longer, and 3 blocks hurt)
+       bot.setControlState('jump', true)
+       bot.setControlState('sprint', true)
+     } else if (physics.canStraightLine(path)) {
+diff --git a/node_modules/mineflayer-pathfinder/lib/astar.js b/node_modules/mineflayer-pathfinder/lib/astar.js
+index e7a82cb..a50ee4c 100644
+--- a/node_modules/mineflayer-pathfinder/lib/astar.js
++++ b/node_modules/mineflayer-pathfinder/lib/astar.js
+@@ -50,6 +50,9 @@ class AStar {
+ 
+     this.maxCost = searchRadius < 0 ? -1 : startNode.h + searchRadius
+     this.visitedChunks = new Set()
++
++    // what the movements remember of the world lives and ends with this search
++    this.known = { cells: new Map(), digTimes: new Map() }
+   }
+ 
+   makeResult (status, node) {
+@@ -65,6 +68,11 @@ class AStar {
+   }
+ 
+   compute () {
++    this.movements.known = this.known
++    try { return this.search() } finally { this.movements.known = null }
++  }
++
++  search () {
+     const computeStartTime = performance.now()
+     while (!this.openHeap.isEmpty()) {
+       if (performance.now() - computeStartTime > this.tickTimeout) { // compute time per tick
+diff --git a/node_modules/mineflayer-pathfinder/lib/goals.js b/node_modules/mineflayer-pathfinder/lib/goals.js
+index cc6d875..a47a7a0 100644
+--- a/node_modules/mineflayer-pathfinder/lib/goals.js
++++ b/node_modules/mineflayer-pathfinder/lib/goals.js
+@@ -172,7 +172,7 @@ class GoalLookAtBlock extends Goal {
+   }
+ 
+   isEnd (node) {
+-    if (node.distanceTo(this.pos.offset(0, this.entityHeight, 0)) > this.reach) return false
++    if (node.distanceTo(this.pos.offset(0, 0.5 - this.entityHeight, 0)) > this.reach) return false
+     // Check faces that could be seen from the current position. If the delta is smaller then 0.5 that means the bot cam most likely not see the face as the block is 1 block thick
+     // this could be false for blocks that have a smaller bounding box then 1x1x1
+     const dx = node.x - (this.pos.x + 0.5)
+diff --git a/node_modules/mineflayer-pathfinder/lib/goto.js b/node_modules/mineflayer-pathfinder/lib/goto.js
+index 0b8b9de..535f192 100644
+--- a/node_modules/mineflayer-pathfinder/lib/goto.js
++++ b/node_modules/mineflayer-pathfinder/lib/goto.js
+@@ -19,16 +19,24 @@ function goto (bot, goal) {
+       cleanup()
+     }
+ 
++    // Only a finished search may say that there is no way. One that ran out of time has found a part of it: that part is
++    // walked and the search goes on from its end, for as long as it leads nearer.
+     function noPathListener (results) {
+-      if (results.path.length === 0) {
+-        cleanup()
++      const end = results.path[results.path.length - 1]
++      if (results.status === 'success' && !end) {
++        giveUp() // there already: a goal that stays set would start a walk of its own later
+       } else if (results.status === 'noPath') {
+-        cleanup(error('NoPath', 'No path to the goal!'))
+-      } else if (results.status === 'timeout') {
+-        cleanup(error('Timeout', 'Took to long to decide path to goal!'))
++        giveUp(error('NoPath', 'No path to the goal!'))
++      } else if (results.status === 'timeout' && !(end && goal.heuristic(end) < goal.heuristic(bot.entity.position.floored()) - 2)) {
++        giveUp(error('Timeout', 'Took to long to decide path to goal!'))
+       }
+     }
+ 
++    function giveUp (err) {
++      cleanup(err)
++      bot.pathfinder.setGoal(null)
++    }
++
+     function goalChangedListener (newGoal) {
+       if (newGoal !== goal) {
+         cleanup(error('GoalChanged', 'The goal was changed before it could be completed!'))
+diff --git a/node_modules/mineflayer-pathfinder/lib/movements.js b/node_modules/mineflayer-pathfinder/lib/movements.js
+index a7e3505..2f8d2c1 100644
+--- a/node_modules/mineflayer-pathfinder/lib/movements.js
++++ b/node_modules/mineflayer-pathfinder/lib/movements.js
+@@ -15,6 +15,9 @@ const diagonalDirections = [
+   { x: 1, z: 1 }
+ ]
+ 
++// a cell as one number (no search spans 65536 blocks)
++const cellKey = (x, y, z) => (x & 0xffff) + (z & 0xffff) * 0x10000 + (y + 0x1000) * 0x100000000
++
+ class Movements {
+   constructor (bot) {
+     const registry = bot.registry
+@@ -48,6 +51,7 @@ class Movements {
+ 
+     this.blocksToAvoid = new Set()
+     this.blocksToAvoid.add(registry.blocksByName.fire.id)
++    if (registry.blocksByName.soul_fire) this.blocksToAvoid.add(registry.blocksByName.soul_fire.id)
+     if (registry.blocksByName.cobweb) this.blocksToAvoid.add(registry.blocksByName.cobweb.id)
+     if (registry.blocksByName.web) this.blocksToAvoid.add(registry.blocksByName.web.id)
+     this.blocksToAvoid.add(registry.blocksByName.lava.id)
+@@ -107,32 +111,39 @@ class Movements {
+     this.maxDropDown = 4
+     this.infiniteLiquidDropdownDistance = true
+ 
+-    this.entityIntersections = {}
++    this.entityIntersections = new Map()
++
++    // What a running search has found out about the world so far (see AStar.compute). Null outside of one.
++    this.known = null
+   }
+ 
++  // (The weights are kept with the block: within a search a cell has one block. A rule that looks at more cells reads
++  // them through the movements it is given: those are remembered too.)
+   exclusionPlace (block) {
+     if (this.exclusionAreasPlace.length === 0) return 0
++    if (block.placeWeight !== undefined) return block.placeWeight
+     let weight = 0
+     for (const a of this.exclusionAreasPlace) {
+-      weight += a(block)
++      weight += a(block, this)
+     }
+-    return weight
++    return (block.placeWeight = weight)
+   }
+ 
+   exclusionStep (block) {
+     if (this.exclusionAreasStep.length === 0) return 0
++    if (block.stepWeight !== undefined) return block.stepWeight
+     let weight = 0
+     for (const a of this.exclusionAreasStep) {
+-      weight += a(block)
++      weight += a(block, this)
+     }
+-    return weight
++    return (block.stepWeight = weight)
+   }
+ 
+   exclusionBreak (block) {
+     if (this.exclusionAreasBreak.length === 0) return 0
+     let weight = 0
+     for (const a of this.exclusionAreasBreak) {
+-      weight += a(block)
++      weight += a(block, this)
+     }
+     return weight
+   }
+@@ -160,8 +171,13 @@ class Movements {
+     return null
+   }
+ 
++  // a cell not to be touched, even in passing
++  harmful (block) {
++    return this.blocksToAvoid.has(block.type) || this.exclusionStep(block) >= 100
++  }
++
+   clearCollisionIndex () {
+-    this.entityIntersections = {}
++    this.entityIntersections = new Map()
+   }
+ 
+   /**
+@@ -188,8 +204,8 @@ class Movements {
+         for (let y = minY; y < maxY; y++) {
+           for (let x = minX; x < maxX; x++) {
+             for (let z = minZ; z < maxZ; z++) {
+-              this.entityIntersections[`${x},${y},${z}`] = this.entityIntersections[`${x},${y},${z}`] ?? 0
+-              this.entityIntersections[`${x},${y},${z}`] += cost // More ents = more weight
++              const key = cellKey(x, y, z)
++              this.entityIntersections.set(key, (this.entityIntersections.get(key) ?? 0) + cost) // More ents = more weight
+             }
+           }
+         }
+@@ -206,16 +222,25 @@ class Movements {
+    * @returns {number} Number of entities intersecting block
+    */
+   getNumEntitiesAt (pos, dx, dy, dz) {
+-    if (this.allowEntityDetection === false) return 0
++    if (this.allowEntityDetection === false || this.entityIntersections.size === 0) return 0
+     if (!pos) return 0
+-    const y = pos.y + dy
+-    const x = pos.x + dx
+-    const z = pos.z + dz
+-
+-    return this.entityIntersections[`${x},${y},${z}`] ?? 0
++    return this.entityIntersections.get(cellKey(pos.x + dx, pos.y + dy, pos.z + dz)) ?? 0
+   }
+ 
++  // A search asks for the same cell dozens of times. The block it gets is shared: read it, do not change it.
+   getBlock (pos, dx, dy, dz) {
++    if (!this.known || !pos) return this.readBlock(pos, dx, dy, dz)
++    const { cells } = this.known
++    const key = cellKey(pos.x + dx, pos.y + dy, pos.z + dz)
++    let b = cells.get(key)
++    if (b === undefined) {
++      b = this.readBlock(pos, dx, dy, dz)
++      cells.set(key, b)
++    }
++    return b
++  }
++
++  readBlock (pos, dx, dy, dz) {
+     const b = pos ? this.bot.blockAt(new Vec3(pos.x + dx, pos.y + dy, pos.z + dz), false) : null
+     if (!b) {
+       return {
+@@ -229,21 +254,42 @@ class Movements {
+         openable: false
+       }
+     }
++    return this.readTraits(b, pos.y + dy)
++  }
++
++  readTraits (b, y) {
+     b.climbable = this.climbables.has(b.type)
+     b.safe = (b.boundingBox === 'empty' || b.climbable || this.carpets.has(b.type)) && !this.blocksToAvoid.has(b.type)
+     b.physical = b.boundingBox === 'block' && !this.fences.has(b.type)
+     b.replaceable = this.replaceables.has(b.type) && !b.physical
+     b.liquid = this.liquids.has(b.type)
+-    b.height = pos.y + dy
++    b.height = y
+     b.canFall = this.gravityBlocks.has(b.type)
+     b.openable = this.openable.has(b.type)
+ 
++    // doors: an open one is a doorway, not a wall; a closed wooden one is opened (lower half used, upper half let through).
++    // Without this the pathfinder treats every door as solid and can only pass by digging it.
++    if (b.name && b.name.endsWith('_door')) {
++      const props = b.getProperties ? b.getProperties() : {}
++      const open = props.open === true || props.open === 'true'
++      if (open) { b.safe = !this.blocksToAvoid.has(b.type); b.physical = false; b.openable = false }
++      else if (this.canOpenDoors && b.name !== 'iron_door') {
++        if (props.half === 'upper') { b.safe = true; b.physical = false } else b.openable = true
++      }
++    }
++
+     for (const shape of b.shapes) {
+-      b.height = Math.max(b.height, pos.y + dy + shape[4])
++      b.height = Math.max(b.height, y + shape[4])
+     }
+     return b
+   }
+ 
++  // Does it matter to a route that this block has become that one? Not when a torch burns out, grass grows, or a fire dies.
++  differs (before, after) {
++    const [a, b] = [before, after].map(block => this.readTraits(block, 0))
++    return ['physical', 'liquid', 'climbable', 'openable', 'canFall', 'height'].some(k => a[k] !== b[k]) || (a.safe && !b.safe)
++  }
++
+   /**
+    * Takes into account if the block is within a break exclusion area.
+    * @param {import('prismarine-block').Block} block
+@@ -253,7 +299,10 @@ class Movements {
+     if (!this.canDig) {
+       return false
+     }
++    return (block.breakable ??= this.mayBreak(block))
++  }
+ 
++  mayBreak (block) {
+     if (this.dontCreateFlow) {
+       // false if next to liquid
+       if (this.getBlock(block.position, 0, 1, 0).liquid) return false
+@@ -289,13 +338,21 @@ class Movements {
+ 
+     if (block.physical) cost += this.getNumEntitiesAt(block.position, 0, 1, 0) * this.entityCost // Add entity cost if there is an entity above (a breakable block) that will fall
+ 
++    const laborCost = (1 + 3 * this.digTime(block) / 1000) * this.digCost
++    cost += laborCost
++    return cost
++  }
++
++  // ms with the tool the walk will take for it
++  digTime (block) {
++    const known = this.known && this.known.digTimes.get(block.stateId)
++    if (known !== undefined && known !== null) return known
+     const tool = this.bot.pathfinder.bestHarvestTool(block)
+     const enchants = (tool && tool.nbt) ? nbt.simplify(tool.nbt).Enchantments : []
+     const effects = this.bot.entity.effects
+-    const digTime = block.digTime(tool ? tool.type : null, false, false, false, enchants, effects)
+-    const laborCost = (1 + 3 * digTime / 1000) * this.digCost
+-    cost += laborCost
+-    return cost
++    const time = block.digTime(tool ? tool.type : null, false, false, false, enchants, effects)
++    if (this.known) this.known.digTimes.set(block.stateId, time)
++    return time
+   }
+ 
+   getMoveJumpUp (node, dir, neighbors) {
+@@ -303,6 +360,7 @@ class Movements {
+     const blockH = this.getBlock(node, dir.x, 2, dir.z)
+     const blockB = this.getBlock(node, dir.x, 1, dir.z)
+     const blockC = this.getBlock(node, dir.x, 0, dir.z)
++    let heightC = blockC.height
+ 
+     let cost = 2 // move cost (move+jump)
+     const toBreak = []
+@@ -342,11 +400,11 @@ class Movements {
+       toPlace.push({ x: node.x + dir.x, y: node.y - 1, z: node.z + dir.z, dx: 0, dy: 1, dz: 0 })
+       cost += this.placeCost // additional cost for placing a block
+ 
+-      blockC.height += 1
++      heightC += 1
+     }
+ 
+     const block0 = this.getBlock(node, 0, -1, 0)
+-    if (blockC.height - block0.height > 1.2) return // Too high to jump
++    if (heightC - block0.height > 1.2) return // Too high to jump
+ 
+     cost += this.safeOrBreak(blockA, toBreak)
+     if (cost > 100) return
+@@ -395,11 +453,24 @@ class Movements {
+       if (cost > 100) return
+     }
+ 
++    if (this.hitsHead(node, dir)) {
++      cost += this.safeOrBreak(this.getBlock(node, dir.x, 2, dir.z), toBreak)
++      if (cost > 100) return
++    }
++
+     if (this.getBlock(node, 0, 0, 0).liquid) cost += this.liquidCost
+ 
+     neighbors.push(new Move(blockC.position.x, blockC.position.y, blockC.position.z, node.remainingBlocks - toPlace.length, cost, toBreak, toPlace))
+   }
+ 
++  // A small step up (from soul sand or a slab to a full block) is taken without a jump, but the physics lift the body
++  // half a block for it, or as far as the ceiling here lets them: a lower ceiling over the next cell stops it.
++  hitsHead (node, dir) {
++    const [from, to] = [this.getBlock(node, 0, -1, 0), this.getBlock(node, dir.x, -1, dir.z)]
++    if (!from.physical || (to.physical ? to.height : node.y) - from.height < 0.01) return false
++    return this.getBlock(node, dir.x, 2, dir.z).physical && !this.getBlock(node, 0, 2, 0).physical
++  }
++
+   getMoveDiagonal (node, dir, neighbors) {
+     let cost = Math.SQRT2 // move cost
+     const toBreak = []
+@@ -416,7 +487,8 @@ class Movements {
+     const blockD1 = this.getBlock(node, 0, y - 1, dir.z)
+     cost1 += this.safeOrBreak(blockB1, toBreak1)
+     cost1 += this.safeOrBreak(blockC1, toBreak1)
+-    if (blockD1.height - block0.height > 1.2) cost1 += this.safeOrBreak(blockD1, toBreak1)
++    // a diagonal jump up cannot pass two corner blocks at foot level: they must be free (or dug)
++    if (y === 1 || blockD1.height - block0.height > 1.2) cost1 += this.safeOrBreak(blockD1, toBreak1)
+ 
+     let cost2 = 0
+     const toBreak2 = []
+@@ -425,7 +497,17 @@ class Movements {
+     const blockD2 = this.getBlock(node, dir.x, y - 1, 0)
+     cost2 += this.safeOrBreak(blockB2, toBreak2)
+     cost2 += this.safeOrBreak(blockC2, toBreak2)
+-    if (blockD2.height - block0.height > 1.2) cost2 += this.safeOrBreak(blockD2, toBreak2)
++    if (y === 1 || blockD2.height - block0.height > 1.2) cost2 += this.safeOrBreak(blockD2, toBreak2)
++
++    if (y === 0 && this.hitsHead(node, dir)) return
++
++    // the body brushes the cells on both sides, whichever of them it needs free
++    if ([blockB1, blockC1, blockD1, blockB2, blockC2, blockD2].some(b => this.harmful(b))) return
++
++    // Round a corner of rock the body leans out over the cell on the other side, and for a moment nothing else carries it:
++    // no diagonal there without a floor.
++    const [rock, floor] = cost1 < cost2 ? [[blockB2, blockC2], this.getBlock(node, 0, -1, dir.z)] : [[blockB1, blockC1], this.getBlock(node, dir.x, -1, 0)]
++    if (rock.some(b => b.physical) && !floor.physical && !floor.liquid) return
+ 
+     if (cost1 < cost2) {
+       cost += cost1
+@@ -454,11 +536,26 @@ class Movements {
+       neighbors.push(new Move(blockC.position.x, blockC.position.y, blockC.position.z, node.remainingBlocks, cost, toBreak))
+     } else if (this.getBlock(node, dir.x, -2, dir.z).physical || blockD.liquid) {
+       if (!blockD.safe) return // don't self-immolate
++      cost += this.exclusionStep(blockD)
++      if (cost > 100) return
+       cost += this.getNumEntitiesAt(blockC.position, 0, -1, 0) * this.entityCost
+       neighbors.push(new Move(blockC.position.x, blockC.position.y - 1, blockC.position.z, node.remainingBlocks, cost, toBreak))
+     }
+   }
+ 
++  // A drop higher than maxDropDown is survivable only in water, and a fall of that height drifts: the landing must
++  // be open water, liquid in the whole 5x5 around it. (A pool one block wide, or water by the shore, kills.)
++  highDropAllowed (node, blockLand) {
++    if ((node.y - blockLand.position.y) <= this.maxDropDown) return true
++    if (!this.infiniteLiquidDropdownDistance) return false
++    for (let dx = -2; dx <= 2; dx++) {
++      for (let dz = -2; dz <= 2; dz++) {
++        if (!this.getBlock(blockLand.position, dx, 0, dz).liquid) return false
++      }
++    }
++    return true
++  }
++
+   getLandingBlock (node, dir) {
+     let blockLand = this.getBlock(node, dir.x, -2, dir.z)
+     while (blockLand.position && blockLand.position.y > this.bot.game.minY) {
+@@ -467,7 +564,7 @@ class Movements {
+         if (node.y - blockLand.position.y <= this.maxDropDown) return this.getBlock(blockLand.position, 0, 1, 0)
+         return null
+       }
+-      if (!blockLand.safe) return null
++      if (!blockLand.safe || this.harmful(blockLand)) return null
+       blockLand = this.getBlock(blockLand.position, 0, -1, 0)
+     }
+     return null
+@@ -484,7 +581,7 @@ class Movements {
+ 
+     const blockLand = this.getLandingBlock(node, dir)
+     if (!blockLand) return
+-    if (!this.infiniteLiquidDropdownDistance && ((node.y - blockLand.position.y) > this.maxDropDown)) return // Don't drop down into water
++    if (!this.highDropAllowed(node, blockLand)) return
+ 
+     cost += this.safeOrBreak(blockB, toBreak)
+     if (cost > 100) return
+@@ -495,6 +592,7 @@ class Movements {
+ 
+     if (blockC.liquid) return // dont go underwater
+ 
++    if (blockLand.position.y < node.y - 1) cost += this.exclusionStep(blockLand)
+     cost += this.getNumEntitiesAt(blockLand.position, 0, 0, 0) * this.entityCost // add cost for entities
+ 
+     neighbors.push(new Move(blockLand.position.x, blockLand.position.y, blockLand.position.z, node.remainingBlocks - toPlace.length, cost, toBreak, toPlace))
+@@ -509,12 +607,14 @@ class Movements {
+ 
+     const blockLand = this.getLandingBlock(node, { x: 0, z: 0 })
+     if (!blockLand) return
++    if (!this.highDropAllowed(node, blockLand)) return   // the straight drop had no height check at all
+ 
+     cost += this.safeOrBreak(block0, toBreak)
+     if (cost > 100) return
+ 
+     if (this.getBlock(node, 0, 0, 0).liquid) return // dont go underwater
+ 
++    if (blockLand.position.y < node.y - 1) cost += this.exclusionStep(blockLand)
+     cost += this.getNumEntitiesAt(blockLand.position, 0, 0, 0) * this.entityCost // add cost for entities
+ 
+     neighbors.push(new Move(blockLand.position.x, blockLand.position.y, blockLand.position.z, node.remainingBlocks - toPlace.length, cost, toBreak, toPlace))
+diff --git a/node_modules/mineflayer-pathfinder/lib/physics.js b/node_modules/mineflayer-pathfinder/lib/physics.js
+index ef9e389..3bdfc72 100644
+--- a/node_modules/mineflayer-pathfinder/lib/physics.js
++++ b/node_modules/mineflayer-pathfinder/lib/physics.js
+@@ -1,5 +1,17 @@
+ const { PlayerState } = require('prismarine-physics')
+ 
++// The physics lay a player exactly against a wall, and rounding can put its edge a hair inside the block. From then on
++// that wall does not stop it: it slides in, and the server refuses every further move. So stay a hair away.
++// (faces of blocks lie on sixteenths; the player is 0.6 wide)
++function clearOfWalls (pos) {
++  for (const axis of ['x', 'z']) {
++    for (const side of [-0.3, 0.3]) {
++      const edge = (pos[axis] + side) * 16
++      if (Math.abs(edge - Math.round(edge)) < 1e-8) pos[axis] -= Math.sign(side) * 1e-7
++    }
++  }
++}
++
+ class Physics {
+   constructor (bot) {
+     this.bot = bot
+@@ -31,6 +43,7 @@ class Physics {
+     for (let i = 0; i < ticks; i++) {
+       controller(state, i)
+       this.bot.physics.simulatePlayer(state, this.world)
++      clearOfWalls(state.pos)
+       if (state.isInLava) return state
+       if (goal(state)) return state
+     }
+@@ -116,8 +129,11 @@ class Physics {
+       state.control.forward = true
+       state.control.jump = jump && tick >= jumpAfter
+       state.control.sprint = sprint
++      // (whoever sneaks along an edge lets go where the route leads down it: sneaking, it could only jump off)
++      state.control.sneak = false
+     }
+   }
+ }
+ 
+ module.exports = Physics
++module.exports.clearOfWalls = clearOfWalls

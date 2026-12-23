@@ -1,0 +1,10 @@
+node_modules/
+data/
+*.log
+.DS_Store
+# where a key for the decision API may end up
+.env*
+.mcp.json
+.claude/
+.codex/
+.cursor/

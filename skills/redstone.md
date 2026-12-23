@@ -1,0 +1,39 @@
+---
+name: redstone
+description: redstone circuits: power sources, dust range, repeaters, lamps, doors, pistons, torches (NOT gates)
+---
+# Redstone
+- **Power sources:**
+  - lever: toggles. Place it with `lever[face=floor,facing=east]` or on a wall with `lever[face=wall,facing=…]`.
+  - Buttons: short pulse.
+  - Pressure plates, daylight_detector.
+  - redstone_torch: always on, unless the block it is attached to is powered; then it turns off. That makes it an inverter.
+  - redstone_block.
+- **redstone_wire** (dust, the item is `redstone`):
+  - Carries a signal up to 15 blocks; strength drops 1 per block.
+  - Must sit on a solid block.
+  - Connects to neighbors on the same level, and up or down one block in steps.
+- **repeater:**
+  - Restores the signal to 15 and goes one way only.
+  - **The signal travels opposite to the `facing` property:** `repeater[facing=west]` sends east. To send toward direction D, use facing = opposite of D.
+  - Use one at least every 15 dust.
+  - Crafted from 3 stone + 2 redstone_torch + 1 redstone.
+- **Outputs:**
+  - redstone_lamp: lit while powered.
+  - Doors (iron_door needs redstone; a stone button holds it open for 1 s only, too short to press and walk through in two calls: a pressure plate on the inside and a lever or wooden button outside).
+  - Pistons and sticky pistons: `piston[facing=up]`, facing = the direction it pushes.
+  - Dispensers, note blocks.
+- **Powering a block:** a lever, a repeater pointing into it, or dust pointing into a solid block "powers" that block, which then powers lamps and torches next to it.
+- **Planning:**
+  - Draw the circuit as a single blueprint layer (or a few). Dust goes on top of stone.
+  - Put the lever at one end and the output at the other.
+  - A place the player names is fixed ("the lever next to me", "the lamp by the door"): start the circuit there and run it over the ground as it is (a row of cobblestone under the dust levels bumps); do not move the whole circuit to flatter ground somewhere else.
+  - Then `use` the lever and `look mode=layers` to read power levels and `lit=` / `powered=`.
+- **Materials:**
+  - redstone dust: mine redstone_ore with an iron pickaxe or better, deep underground (y<16).
+  - lamp: 4 redstone + 1 glowstone.
+  - lever: stick + cobblestone.
+  - redstone_torch: stick + redstone.
+- **Example:** lever, then 10 dust, a repeater, 9 dust and a lamp, all in one row going east:
+  - palette `{"L":"lever[face=floor,facing=east]","w":"redstone_wire","R":"repeater[facing=west]","M":"redstone_lamp"}`
+  - row `"LwwwwwwwwwwRwwwwwwwwwM"`
