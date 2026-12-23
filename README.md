@@ -34,8 +34,8 @@ five runs that got there from nothing. The other four, with other versions of th
 map, but the tools had been improved on that map before.
 
 **No deaths in 162 tries at 27 dangerous scenes**, with the player mostly in iron armor and the agent taking four seconds
-between two calls. Each scene was played three times with a decision API and three times without. The scenes are modeled on
-earlier deaths. Some of them:
+between two calls. Each scene was played three times with a decision API and three times without. Many are modeled on how
+players died in earlier runs. Some of them:
 
 | Scene | Health lost, of 20 (average) |
 |---|---|
